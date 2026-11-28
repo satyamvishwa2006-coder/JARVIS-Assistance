@@ -11,6 +11,7 @@ venv/
 
 # SQLite database
 backend/database/jarvis.db
+backend/database/jarvis.db-*
 
 # Node / Frontend
 frontend/node_modules/
