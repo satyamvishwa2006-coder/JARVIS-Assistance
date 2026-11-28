@@ -12,17 +12,26 @@ load_dotenv(PROJECT_ROOT / ".env")
 load_dotenv(BASE_DIR / ".env")
 
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
-DEFAULT_GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 NVIDIA_API_KEY: str = os.getenv("NVIDIA_API_KEY", "").strip()
-DEFAULT_NVIDIA_MODEL: str = os.getenv("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct").strip() or "meta/llama-3.1-8b-instruct"
+DEFAULT_NVIDIA_MODEL: str = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-bolt-e4b").strip() or "nvidia/nemotron-3.5-bolt-e4b"
+CORS_ORIGINS: list[str] = [
+    o.strip()
+    for o in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if o.strip()
+]
 DATABASE_PATH: Path = BASE_DIR / "database" / "jarvis.db"
 
 AVAILABLE_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-4-hydrogen",
     "gemini-4-argon",
     "gemini-4-neon",
     "gemini-4-carbon",
-    "gemini-3.5-flash-lite",
 ]
 
 JARVIS_SYSTEM_PROMPT = (

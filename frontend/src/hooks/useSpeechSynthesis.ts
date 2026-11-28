@@ -1,12 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { formatForSpeech } from '../utils/speechText';
+import { detectTextLanguage, formatForSpeech } from '../utils/speechText';
 
-/**
- * Select the best available British male / natural English voice on the system
- * to evoke a calm, sophisticated JARVIS-like delivery.
- */
-export function pickJarvisVoice(voices: SpeechSynthesisVoice[], preferredName?: string): SpeechSynthesisVoice | null {
+export function pickJarvisVoice(
+  voices: SpeechSynthesisVoice[],
+  preferredName?: string,
+  textLang: 'hindi' | 'hinglish' | 'english' = 'english'
+): SpeechSynthesisVoice | null {
   if (!voices.length) return null;
+
+  if (textLang === 'hindi') {
+    const hiVoice =
+      voices.find((v) => v.lang.toLowerCase().startsWith('hi') && /natural|google|swara|madhur/i.test(v.name)) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith('hi'));
+    if (hiVoice) return hiVoice;
+  }
+
+  if (textLang === 'hinglish') {
+    const inVoice =
+      voices.find((v) => v.lang.toLowerCase() === 'en-in' && /natural|google|prabhat|neerja/i.test(v.name)) ||
+      voices.find((v) => v.lang.toLowerCase() === 'en-in') ||
+      voices.find((v) => v.lang.toLowerCase().startsWith('hi'));
+    if (inVoice) return inVoice;
+  }
 
   if (preferredName) {
     const exact = voices.find((v) => v.name === preferredName);
@@ -34,6 +49,8 @@ export interface SpeakOptions {
   rate?: number;
   volume?: number;
   muted?: boolean;
+  laughterEnabled?: boolean;
+  onFirstAudioStart?: () => void;
   onAllDone?: () => void;
 }
 
@@ -46,12 +63,18 @@ export function useSpeechSynthesis() {
 
   const queueRef = useRef<string[]>([]);
   const activeRef = useRef(false);
+  const firstAudioFiredRef = useRef(false);
+  const cachedVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
   const optsRef = useRef<SpeakOptions>({});
   const pendingGreetingRef = useRef<{ text: string; opts?: SpeakOptions } | null>(null);
 
   useEffect(() => {
     if (!supported) return;
-    const loadVoices = () => setVoices(window.speechSynthesis.getVoices());
+    const loadVoices = () => {
+      const list = window.speechSynthesis.getVoices();
+      setVoices(list);
+      cachedVoiceRef.current = pickJarvisVoice(list, optsRef.current.voiceName);
+    };
     loadVoices();
     window.speechSynthesis.onvoiceschanged = loadVoices;
     return () => {
@@ -62,6 +85,7 @@ export function useSpeechSynthesis() {
   const stopSpeaking = useCallback(() => {
     queueRef.current = [];
     activeRef.current = false;
+    firstAudioFiredRef.current = false;
     if (supported) {
       window.speechSynthesis.cancel();
     }
@@ -72,6 +96,7 @@ export function useSpeechSynthesis() {
     if (!supported) return;
     if (queueRef.current.length === 0) {
       activeRef.current = false;
+      firstAudioFiredRef.current = false;
       setIsSpeaking(false);
       const doneCb = optsRef.current.onAllDone;
       optsRef.current.onAllDone = undefined;
@@ -80,13 +105,14 @@ export function useSpeechSynthesis() {
     }
 
     const nextText = queueRef.current.shift()!;
-    const clean = formatForSpeech(nextText);
+    const { voiceName, rate = 1.0, volume = 1.0, muted = false, laughterEnabled = true } = optsRef.current;
+    const textLang = detectTextLanguage(nextText);
+    const clean = formatForSpeech(nextText, false, laughterEnabled);
     if (!clean) {
       processNext();
       return;
     }
 
-    const { voiceName, rate = 1.0, volume = 1.0, muted = false } = optsRef.current;
     if (muted || volume <= 0) {
       processNext();
       return;
@@ -98,11 +124,23 @@ export function useSpeechSynthesis() {
     const utterance = new SpeechSynthesisUtterance(clean);
     utterance.rate = Math.min(2.0, Math.max(0.5, rate));
     utterance.volume = Math.min(1.0, Math.max(0.0, volume));
-    utterance.pitch = 0.9; // Calm, slightly deeper register
+    utterance.pitch = 0.9;
+    utterance.lang = textLang === 'hindi' ? 'hi-IN' : textLang === 'hinglish' ? 'en-IN' : 'en-GB';
 
-    const chosen = pickJarvisVoice(voices, voiceName);
+    const chosen =
+      textLang !== 'english'
+        ? pickJarvisVoice(voices, voiceName, textLang)
+        : voiceName
+        ? pickJarvisVoice(voices, voiceName, 'english')
+        : cachedVoiceRef.current || pickJarvisVoice(voices, undefined, 'english');
     if (chosen) utterance.voice = chosen;
 
+    utterance.onstart = () => {
+      if (!firstAudioFiredRef.current) {
+        firstAudioFiredRef.current = true;
+        optsRef.current.onFirstAudioStart?.();
+      }
+    };
     utterance.onend = () => {
       if (activeRef.current) {
         processNext();
@@ -116,6 +154,12 @@ export function useSpeechSynthesis() {
 
     window.speechSynthesis.speak(utterance);
   }, [supported, voices]);
+
+  const beginTurnSpeech = useCallback((options?: SpeakOptions) => {
+    stopSpeaking();
+    firstAudioFiredRef.current = false;
+    optsRef.current = options || {};
+  }, [stopSpeaking]);
 
   const enqueueChunk = useCallback(
     (chunkText: string, options?: SpeakOptions) => {
@@ -138,6 +182,7 @@ export function useSpeechSynthesis() {
       if (!supported || !text.trim()) return;
       stopSpeaking();
       setLastSpokenText(text);
+      firstAudioFiredRef.current = false;
       optsRef.current = options || {};
       if (options?.muted) return;
 
@@ -147,10 +192,6 @@ export function useSpeechSynthesis() {
     [processNext, stopSpeaking, supported]
   );
 
-  /**
-   * Attempt automatic startup greeting; if browser autoplay policy prevents speaking
-   * before user interaction, mark autoplayBlocked so the UI can show a 1-click button.
-   */
   const speakGreeting = useCallback(
     (text: string, options?: SpeakOptions) => {
       if (!supported || !text.trim() || options?.muted) return;
@@ -186,7 +227,6 @@ export function useSpeechSynthesis() {
 
       window.speechSynthesis.speak(utterance);
 
-      // Detect silent autoplay block if onstart hasn't fired within 700ms
       setTimeout(() => {
         if (!started && !window.speechSynthesis.speaking) {
           pendingGreetingRef.current = { text, opts: options };
@@ -212,14 +252,12 @@ export function useSpeechSynthesis() {
     isSpeaking,
     lastSpokenText,
     autoplayBlocked,
+    beginTurnSpeech,
     enqueueChunk,
     speakFull,
     speakGreeting,
     unlockAndPlayGreeting,
     stopSpeaking,
     setLastSpokenText,
-    setOnAllDone: (cb?: () => void) => {
-      optsRef.current.onAllDone = cb;
-    },
   };
 }

@@ -1,4 +1,4 @@
-"""Chat & conversational AI endpoints (standard + SSE streaming)."""
+"""Chat & conversational AI endpoints (async standard + ultra-low-latency SSE streaming)."""
 
 import json
 from fastapi import APIRouter
@@ -13,7 +13,7 @@ from database.db import (
     list_chat_history,
 )
 from models.schemas import ChatRequest, ChatResponse
-from services.ai_service import generate_ai_reply, reset_session, stream_ai_reply
+from services.ai_service import generate_ai_reply_async, reset_session, stream_ai_reply_async
 
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -35,9 +35,10 @@ async def chat(req: ChatRequest):
         ai_source = "command"
         model_used = settings.get("ai_model", "gemini-4-hydrogen")
         interaction_id = None
+        detected_language = "english"
         action = cmd_result.get("action")
     else:
-        reply, ai_source, model_used, interaction_id = generate_ai_reply(
+        reply, ai_source, model_used, interaction_id, detected_language = await generate_ai_reply_async(
             message=req.message,
             student_mode=student_mode,
             session_id=req.session_id or "default",
@@ -45,7 +46,7 @@ async def chat(req: ChatRequest):
             conversation_mode=conv_mode,
         )
         action = None
-        add_activity_log("AI Query", f"{ai_source} ({conv_mode})")
+        add_activity_log("AI Query", f"{ai_source} ({model_used})")
 
     if save_history:
         add_chat_message("assistant", reply, mode=conv_mode, ai_source=ai_source)
@@ -56,6 +57,7 @@ async def chat(req: ChatRequest):
         model=model_used,
         student_mode=student_mode,
         conversation_mode=conv_mode,
+        detected_language=detected_language,
         interaction_id=interaction_id,
         action=action,
     )
@@ -63,7 +65,7 @@ async def chat(req: ChatRequest):
 
 @router.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
-    """Low-latency Server-Sent Events (SSE) streaming chat endpoint."""
+    """Async ultra-low-latency Server-Sent Events (SSE) streaming chat endpoint."""
     settings = get_all_settings()
     save_history = settings.get("save_chat_history", "true") == "true"
     student_mode = req.student_mode or (settings.get("student_mode", "false") == "true")
@@ -74,7 +76,7 @@ async def chat_stream(req: ChatRequest):
 
     cmd_result = await process_command(req.message)
 
-    def event_generator():
+    async def event_generator():
         if cmd_result["handled"]:
             reply = cmd_result["reply"]
             yield f"data: {json.dumps({'type': 'chunk', 'text': reply})}\n\n"
@@ -91,7 +93,7 @@ async def chat_stream(req: ChatRequest):
             return
 
         meta = None
-        for kind, payload in stream_ai_reply(
+        async for kind, payload in stream_ai_reply_async(
             message=req.message,
             student_mode=student_mode,
             session_id=req.session_id or "default",
@@ -107,7 +109,7 @@ async def chat_stream(req: ChatRequest):
             full_text = meta.get("full_text", "")
             ai_source = meta.get("ai_source", "demo")
             model_used = meta.get("model", "gemini-4-hydrogen")
-            add_activity_log("AI Stream", f"{ai_source} ({conv_mode})")
+            add_activity_log("AI Stream", f"{ai_source} ({model_used})")
             if save_history and full_text:
                 add_chat_message("assistant", full_text, mode=conv_mode, ai_source=ai_source)
             done_payload = {
@@ -115,7 +117,9 @@ async def chat_stream(req: ChatRequest):
                 "ai_source": ai_source,
                 "model": model_used,
                 "conversation_mode": conv_mode,
+                "detected_language": meta.get("detected_language", "english"),
                 "action": None,
+                "error": meta.get("error"),
             }
             yield f"data: {json.dumps(done_payload)}\n\n"
 

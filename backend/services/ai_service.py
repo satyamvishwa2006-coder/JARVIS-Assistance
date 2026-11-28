@@ -1,8 +1,10 @@
-"""AI integration service: Gemini primary + NVIDIA NIM secondary fallback + Streaming + Demo mode."""
+"""AI integration service: Real Gemini connectivity, per-model 429 handling, and verified fallback."""
 
+import asyncio
 import json
 import re
-from typing import Any, Dict, Generator, List, Optional, Tuple
+import time
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 import httpx
 from google import genai
 
@@ -17,33 +19,261 @@ from config.settings import (
     is_gemini_configured,
     is_nvidia_configured,
 )
-from database.db import get_all_settings, list_chat_history, list_memories
+from database.db import get_chat_context_bundle
 
 
 _session_interactions: Dict[str, str] = {}
+_gemini_client: Optional[genai.Client] = None
+_async_http_client: Optional[httpx.AsyncClient] = None
+
+# Per-model rate-limit tracking (avoids blocking working models when another hits 429)
+_model_cooldown_until: Dict[str, float] = {}
+_model_cooldown_reason: Dict[str, str] = {}
+_health_cache: Dict[str, Any] = {"ts": 0.0, "result": None}
+
+
+def _get_gemini_client() -> genai.Client:
+    global _gemini_client
+    if _gemini_client is None:
+        # timeout in google-genai http_options is in milliseconds (12000ms = 12s)
+        _gemini_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 12000})
+    return _gemini_client
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _async_http_client
+    if _async_http_client is None or _async_http_client.is_closed:
+        _async_http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+    return _async_http_client
 
 
 def reset_session(session_id: str = "default") -> None:
-    """Clear stored interaction ID for a session."""
     _session_interactions.pop(session_id, None)
 
 
-def _select_relevant_memories(query: str, max_items: int = 8) -> List[Dict[str, Any]]:
-    """Retrieve user-approved memories relevant to the current query plus profile memories."""
-    memories = list_memories()
+def _parse_retry_seconds(err_text: str) -> float:
+    """Parse Retry-After or Gemini duration strings like '2h20m38s' / '45s'."""
+    total = 0.0
+    m_h = re.search(r"(\d+)\s*h", err_text)
+    m_m = re.search(r"(\d+)\s*m(?!s)", err_text)
+    m_s = re.search(r"(\d+)\s*s", err_text)
+    if m_h:
+        total += int(m_h.group(1)) * 3600
+    if m_m:
+        total += int(m_m.group(1)) * 60
+    if m_s:
+        total += int(m_s.group(1))
+    return min(max(total, 30.0), 3600.0) if total > 0 else 60.0
+
+
+def _classify_gemini_error(exc: Exception) -> Tuple[str, str, float]:
+    """Classify Gemini error into ('RATE_LIMITED'|'CONFIGURATION_ERROR'|'OFFLINE', message, cooldown_sec)."""
+    msg = str(exc)
+    lower = msg.lower()
+    if "429" in msg or "rate limit" in lower or "quota" in lower or "too_many_requests" in lower:
+        cd = _parse_retry_seconds(msg)
+        return "RATE_LIMITED", f"Quota/rate limit reached. Retry in ~{int(cd)}s.", cd
+    if "401" in msg or "403" in msg or "api key" in lower or "unauthorized" in lower or "permission" in lower:
+        return "CONFIGURATION_ERROR", "Invalid or unauthorized GEMINI_API_KEY.", 15.0
+    return "OFFLINE", f"Gemini network/service error: {msg[:120]}", 15.0
+
+
+async def check_gemini_health(force: bool = False) -> Dict[str, Any]:
+    """
+    Perform a real, lightweight Gemini API connectivity check (cached for 25s).
+    Returns state in: CONNECTED | RATE_LIMITED | CONFIGURATION_ERROR | OFFLINE.
+    """
+    if not is_gemini_configured():
+        return {
+            "connection_state": "CONFIGURATION_ERROR",
+            "gemini_configured": False,
+            "nvidia_configured": is_nvidia_configured(),
+            "active_model": DEFAULT_GEMINI_MODEL,
+            "message": "GEMINI_API_KEY is not configured in .env.",
+        }
+
+    now = time.monotonic()
+    if not force and _health_cache["result"] is not None and (now - _health_cache["ts"]) < 25.0:
+        return _health_cache["result"]
+
+    http = _get_http_client()
+    # Try default model first, then flash-lite fallback if default is rate-limited
+    candidates = [DEFAULT_GEMINI_MODEL]
+    for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        if m not in candidates:
+            candidates.append(m)
+
+    last_state = "OFFLINE"
+    last_msg = "Unable to reach Gemini API."
+
+    for model in candidates:
+        try:
+            resp = await http.post(
+                "https://generativelanguage.googleapis.com/v1/interactions",
+                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                json={"model": model, "input": "OK"},
+                timeout=6.0,
+            )
+            if resp.status_code == 200:
+                res = {
+                    "connection_state": "CONNECTED",
+                    "gemini_configured": True,
+                    "nvidia_configured": is_nvidia_configured(),
+                    "active_model": model,
+                    "message": f"Connected to Gemini ({model}).",
+                }
+                _health_cache["ts"] = now
+                _health_cache["result"] = res
+                return res
+            if resp.status_code == 429:
+                cd = _parse_retry_seconds(resp.text)
+                _model_cooldown_until[model] = now + cd
+                _model_cooldown_reason[model] = f"429 rate limit ({int(cd)}s)"
+                last_state = "RATE_LIMITED"
+                last_msg = f"Rate limit reached on {model}. Retry later."
+                continue
+            if resp.status_code in (401, 403):
+                res = {
+                    "connection_state": "CONFIGURATION_ERROR",
+                    "gemini_configured": False,
+                    "nvidia_configured": is_nvidia_configured(),
+                    "active_model": model,
+                    "message": "GEMINI_API_KEY was rejected (401/403). Check your key.",
+                }
+                _health_cache["ts"] = now
+                _health_cache["result"] = res
+                return res
+            last_state = "OFFLINE"
+            last_msg = f"Gemini returned HTTP {resp.status_code}."
+        except Exception as exc:
+            last_state = "OFFLINE"
+            last_msg = f"Network error contacting Gemini: {str(exc)[:100]}"
+
+    res = {
+        "connection_state": last_state,
+        "gemini_configured": True,
+        "nvidia_configured": is_nvidia_configured(),
+        "active_model": candidates[0],
+        "message": last_msg,
+    }
+    _health_cache["ts"] = now
+    _health_cache["result"] = res
+    return res
+
+
+def classify_query_tier(message: str, conversation_mode: str) -> Tuple[str, str]:
+    lower = message.lower().strip()
+    word_count = len(lower.split())
+    complex_keywords = (
+        "explain", "code", "debug", "program", "algorithm", "architecture",
+        "compare", "difference", "viva", "study plan", "step by step",
+        "derive", "analyze", "why does", "how does", "summarize",
+    )
+    if conversation_mode == "quick":
+        return "simple", "\n[LENGTH: Answer in 1 crisp sentence.]"
+    if conversation_mode in ("deep_think", "study"):
+        return "complex", "\n[LENGTH: Provide a clear, structured explanation with examples.]"
+    if any(k in lower for k in complex_keywords) or word_count > 18:
+        return "complex", "\n[LENGTH: Give a clear, structured explanation without rambling.]"
+    if word_count <= 8:
+        return "simple", "\n[LENGTH: Answer in 1 direct sentence.]"
+    return "normal", "\n[LENGTH: Answer in 2-4 natural, concise sentences.]"
+
+
+def _candidate_gemini_models(requested_model: Optional[str], settings_model: str, tier: str) -> List[str]:
+    """Return ordered list of non-rate-limited Gemini models to try."""
+    base = requested_model or DEFAULT_GEMINI_MODEL or settings_model
+    if base not in AVAILABLE_MODELS:
+        base = DEFAULT_GEMINI_MODEL
+    ordered = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"] if tier == "simple" else [DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", base]
+    now = time.monotonic()
+    unique: List[str] = []
+    for m in ordered:
+        if m not in unique and now >= _model_cooldown_until.get(m, 0.0):
+            unique.append(m)
+    return unique
+
+
+def detect_message_language(
+    message: str,
+    preferred_language: str = "auto_detect",
+    auto_detect: bool = True,
+) -> str:
+    lower = message.lower()
+    if re.search(r"\b(in\s+hindi|hindi\s+mein|hindi\s+me)\b", lower):
+        return "hindi"
+    if re.search(r"\b(in\s+hinglish|hinglish\s+mein|hinglish\s+me)\b", lower):
+        return "hinglish"
+    if re.search(r"\b(in\s+english|english\s+mein|english\s+me)\b", lower):
+        return "english"
+    if preferred_language in ("english", "hindi", "hinglish"):
+        return preferred_language
+    if not auto_detect:
+        return "english"
+    if re.search(r"[\u0900-\u097F]", message):
+        return "hindi"
+    hinglish_cues = {
+        "kya", "hai", "hain", "kaise", "kaisa", "kaisi", "samjhao", "batao",
+        "bhai", "yaar", "karo", "nahi", "haan", "mujhe", "mera", "meri",
+        "tum", "aap", "kyun", "matlab", "accha", "theek", "kaun", "kahan",
+        "kitna", "chalo", "sikhao", "padhao", "bolo",
+    }
+    words = set(re.findall(r"[a-z]+", lower))
+    if len(words & hinglish_cues) >= 2 or (len(words & hinglish_cues) == 1 and len(words) <= 6):
+        return "hinglish"
+    return "english"
+
+
+def _build_personality_directives(settings: Dict[str, str], target_lang: str) -> str:
+    try:
+        humour = max(0, min(100, int(settings.get("humour_level", "65"))))
+    except ValueError:
+        humour = 65
+    try:
+        empathy = max(0, min(100, int(settings.get("emotional_expression", "75"))))
+    except ValueError:
+        empathy = 75
+    laughter = settings.get("laughter_enabled", "true") == "true"
+
+    parts: List[str] = [f"\n[PERSONALITY: Humour={humour}%, Emotional Expression={empathy}%]"]
+    if humour <= 20:
+        parts.append("- Keep tone strictly serious and factual; avoid jokes or sarcasm.")
+    elif humour < 55:
+        parts.append("- Use subtle, dry wit only occasionally.")
+    else:
+        laugh_note = " You may express a subtle natural chuckle (e.g. 'Heh,') when something is genuinely funny." if laughter else " Do not include laughter expressions."
+        parts.append(f"- Use natural, intelligent humour and playful sarcasm when appropriate.{laugh_note} Never joke during serious or sad topics.")
+
+    if empathy <= 25:
+        parts.append("- Keep emotional expression understated and matter-of-fact.")
+    elif empathy < 60:
+        parts.append("- Show balanced warmth and attentiveness to the user's mood.")
+    else:
+        parts.append("- Be emotionally perceptive: show genuine warmth, celebrate achievements, and respond gently during difficult moments.")
+
+    if target_lang == "hindi":
+        parts.append("[LANGUAGE: Respond naturally in Hindi (Devanagari script) with a calm, intelligent JARVIS tone.]")
+    elif target_lang == "hinglish":
+        parts.append("[LANGUAGE: Respond naturally in conversational Hinglish (Hindi written in Latin script mixed with clear English technical terms).]")
+    else:
+        parts.append("[LANGUAGE: Respond in clear, natural English.]")
+    return "\n".join(parts)
+
+
+def _select_relevant_memories(memories: List[Dict[str, Any]], query: str, max_items: int = 6) -> List[Dict[str, Any]]:
     if not memories:
         return []
-
     query_tokens = set(re.findall(r"[a-z0-9]{3,}", query.lower()))
     scored: List[Tuple[int, Dict[str, Any]]] = []
     for m in memories:
-        text_lower = m["content"].lower()
         cat_lower = m.get("category", "").lower()
         score = 2 if cat_lower in ("profile", "user", "name", "preference") else 0
-        mem_tokens = set(re.findall(r"[a-z0-9]{3,}", text_lower))
+        mem_tokens = set(re.findall(r"[a-z0-9]{3,}", m["content"].lower()))
         score += len(query_tokens & mem_tokens)
         scored.append((score, m))
-
     scored.sort(key=lambda x: x[0], reverse=True)
     return [item[1] for item in scored[:max_items]]
 
@@ -51,45 +281,39 @@ def _select_relevant_memories(query: str, max_items: int = 8) -> List[Dict[str, 
 def _build_system_instruction(
     conversation_mode: str,
     query: str,
-    preferred_name: str = "",
+    preferred_name: str,
+    memories: List[Dict[str, Any]],
+    length_hint: str,
+    settings: Dict[str, str],
+    target_lang: str,
 ) -> str:
-    """Build system instruction with mode, preferred name, and relevant memories."""
     mode_key = conversation_mode if conversation_mode in CONVERSATION_MODES else "normal"
-    instruction = JARVIS_SYSTEM_PROMPT + CONVERSATION_MODES[mode_key]
-
+    personality = _build_personality_directives(settings, target_lang)
+    instruction = JARVIS_SYSTEM_PROMPT + CONVERSATION_MODES[mode_key] + personality + length_hint
     if preferred_name.strip():
-        instruction += f"\n\nThe user's preferred name is {preferred_name.strip()}. Use it naturally on occasion."
-
-    memories = _select_relevant_memories(query)
-    if memories:
-        mem_lines = [f"- [{m['category']}] {m['content']}" for m in memories]
-        instruction += "\n\nRelevant user-approved memories:\n" + "\n".join(mem_lines)
-
+        instruction += f"\nThe user's preferred name is {preferred_name.strip()}."
+    rel_mem = _select_relevant_memories(memories, query)
+    if rel_mem:
+        instruction += "\nRelevant memories:\n" + "\n".join(f"- {m['content']}" for m in rel_mem)
     return instruction
 
 
-def _build_context_prompt(message: str, history_limit: int = 10) -> str:
-    """Include recent conversation turns so follow-up pronouns ('it', 'that', 'why?') always resolve."""
-    history = list_chat_history(limit=history_limit)
-    # Exclude the just-saved identical trailing user message if present
+def _build_context_prompt(message: str, history: List[Dict[str, Any]]) -> str:
     if history and history[-1]["role"] == "user" and history[-1]["content"] == message:
         history = history[:-1]
-
     if not history:
         return message
-
-    lines = ["Recent conversation context:"]
-    for item in history[-8:]:
+    lines = ["Recent context:"]
+    for item in history[-6:]:
         speaker = "User" if item["role"] == "user" else "JARVIS"
         lines.append(f"{speaker}: {item['content']}")
-    lines.append(f"\nCurrent user message: {message}")
+    lines.append(f"User: {message}")
     return "\n".join(lines)
 
 
-def _build_nvidia_messages(message: str, system_instruction: str, history_limit: int = 10) -> List[Dict[str, str]]:
-    history = list_chat_history(limit=history_limit)
+def _build_nvidia_messages(message: str, system_instruction: str, history: List[Dict[str, Any]]) -> List[Dict[str, str]]:
     messages: List[Dict[str, str]] = [{"role": "system", "content": system_instruction}]
-    for item in history:
+    for item in history[-6:]:
         if item["role"] in ("user", "assistant"):
             messages.append({"role": item["role"], "content": item["content"]})
     if not messages or messages[-1]["role"] != "user" or messages[-1]["content"] != message:
@@ -97,254 +321,247 @@ def _build_nvidia_messages(message: str, system_instruction: str, history_limit:
     return messages
 
 
-def _call_nvidia_secondary(message: str, system_instruction: str, conversation_mode: str = "normal") -> Tuple[str, str]:
-    """Call NVIDIA NIM OpenAI-compatible chat completions API as secondary fallback."""
-    messages = _build_nvidia_messages(message, system_instruction)
-    max_tokens = 256 if conversation_mode == "quick" else 1024
-
-    with httpx.Client(timeout=12.0) as client:
-        resp = client.post(
-            "https://integrate.api.nvidia.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {NVIDIA_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": DEFAULT_NVIDIA_MODEL,
-                "messages": messages,
-                "temperature": 0.65,
-                "max_tokens": max_tokens,
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        reply = data["choices"][0]["message"]["content"].strip()
-        return reply, DEFAULT_NVIDIA_MODEL
-
-
-def _stream_nvidia_secondary(
-    message: str,
-    system_instruction: str,
-    conversation_mode: str = "normal",
-) -> Generator[str, None, None]:
-    """Stream tokens from NVIDIA NIM OpenAI-compatible API."""
-    messages = _build_nvidia_messages(message, system_instruction)
-    max_tokens = 256 if conversation_mode == "quick" else 1024
-
-    with httpx.Client(timeout=15.0) as client:
-        with client.stream(
-            "POST",
-            "https://integrate.api.nvidia.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {NVIDIA_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": DEFAULT_NVIDIA_MODEL,
-                "messages": messages,
-                "temperature": 0.65,
-                "max_tokens": max_tokens,
-                "stream": True,
-            },
-        ) as resp:
-            resp.raise_for_status()
-            for line in resp.iter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(payload)
-                    delta = chunk["choices"][0].get("delta", {}).get("content")
-                    if delta:
-                        yield delta
-                except Exception:
-                    continue
-
-
 def _demo_fallback_response(message: str, conversation_mode: str, reason: str) -> str:
-    """Provide an honest, helpful demo-mode response when external AI providers are unavailable."""
-    lower = message.lower().strip()
-
-    if conversation_mode == "study" or any(
-        k in lower for k in ["viva", "hinglish", "mcq", "short note", "study plan", "debug", "assignment"]
-    ):
-        if "viva" in lower:
-            return (
-                f"[Demo Mode — {reason}] "
-                "For viva prep, structure your answer in four crisp parts: "
-                "first give a one-sentence definition, then state why it is needed, "
-                "list two key properties or types, and finish with one practical example."
-            )
-        if "hinglish" in lower:
-            return (
-                f"[Demo Mode — {reason}] "
-                "Hinglish mode active hai, Sir. Live AI API abhi reachable nahi hai, "
-                "isliye .env mein valid GEMINI_API_KEY ya NVIDIA_API_KEY configure karte hi main real-time Hinglish explanations dunga."
-            )
-
     if conversation_mode == "quick":
-        return f"[Demo Mode — {reason}] Local commands are active, Sir, though live AI is currently offline."
-
+        return f"[Demo Mode — {reason}] Local commands are active, Sir, though live AI is currently unavailable."
     return (
         f"[Demo Mode — {reason}] "
-        "I'm running in local Demo Mode because neither Gemini nor NVIDIA secondary AI could be reached right now. "
-        "Voice commands, tasks, notes, timers, live weather, system telemetry, and safe desktop actions are all working normally."
+        "I'm running in local Demo Mode because live AI providers could not be reached. "
+        "Voice commands, tasks, notes, timers, live weather, system telemetry, and safe desktop actions remain active."
     )
 
 
-def generate_ai_reply(
+async def generate_ai_reply_async(
     message: str,
     student_mode: bool = False,
     session_id: str = "default",
     requested_model: Optional[str] = None,
     conversation_mode: str = "normal",
-) -> Tuple[str, str, str, Optional[str]]:
-    """
-    Generate an AI reply using Gemini (primary), NVIDIA NIM (secondary), or Demo Mode.
-    Returns: (reply_text, ai_source, model_used, interaction_id)
-    """
-    settings = get_all_settings()
+) -> Tuple[str, str, str, Optional[str], str]:
+    bundle = get_chat_context_bundle(history_limit=8)
+    settings = bundle["settings"]
     mode = "study" if student_mode else (conversation_mode or settings.get("conversation_mode", "normal"))
-    model = requested_model or settings.get("ai_model") or DEFAULT_GEMINI_MODEL
-    if model not in AVAILABLE_MODELS:
-        model = DEFAULT_GEMINI_MODEL
-
-    system_instruction = _build_system_instruction(mode, message, settings.get("preferred_name", ""))
-    contextual_input = _build_context_prompt(message)
+    tier, length_hint = classify_query_tier(message, mode)
+    target_lang = detect_message_language(
+        message,
+        settings.get("preferred_language", "auto_detect"),
+        settings.get("auto_language_detect", "true") == "true",
+    )
+    system_instruction = _build_system_instruction(
+        mode, message, settings.get("preferred_name", ""), bundle["memories"], length_hint, settings, target_lang
+    )
+    contextual_input = _build_context_prompt(message, bundle["history"])
+    max_tokens = 180 if tier == "simple" else (450 if tier == "normal" else 1024)
     primary_err = ""
 
-    # 1. Primary: Gemini API
+    # 1. Primary: Gemini API (trying available non-rate-limited models)
     if is_gemini_configured():
-        prev_id = _session_interactions.get(session_id)
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 12000})
-            kwargs: Dict[str, Any] = {
-                "model": model,
-                "input": message if prev_id else contextual_input,
-                "system_instruction": system_instruction,
-            }
-            if prev_id:
-                kwargs["previous_interaction_id"] = prev_id
+        candidates = _candidate_gemini_models(requested_model, settings.get("ai_model", DEFAULT_GEMINI_MODEL), tier)
+        if not candidates:
+            primary_err = "All Gemini models are currently rate-limited."
+        else:
+            client = _get_gemini_client()
+            prev_id = _session_interactions.get(session_id)
+            for model in candidates:
+                try:
+                    def _sync_call(m: str = model):
+                        kwargs: Dict[str, Any] = {
+                            "model": m,
+                            "input": message if prev_id else contextual_input,
+                            "system_instruction": system_instruction,
+                        }
+                        if prev_id:
+                            kwargs["previous_interaction_id"] = prev_id
+                        try:
+                            return client.interactions.create(**kwargs)
+                        except Exception:
+                            if prev_id:
+                                kwargs.pop("previous_interaction_id", None)
+                                kwargs["input"] = contextual_input
+                                return client.interactions.create(**kwargs)
+                            raise
 
-            try:
-                interaction = client.interactions.create(**kwargs)
-            except Exception:
-                if prev_id:
-                    kwargs.pop("previous_interaction_id", None)
-                    kwargs["input"] = contextual_input
-                    interaction = client.interactions.create(**kwargs)
-                else:
-                    raise
-
-            reply_text = (interaction.output_text or "").strip()
-            if not reply_text:
-                reply_text = "I received an empty response from the AI core, Sir. Could you rephrase that?"
-
-            if getattr(interaction, "id", None):
-                _session_interactions[session_id] = interaction.id
-
-            return reply_text, "gemini", model, getattr(interaction, "id", None)
-        except Exception as exc:
-            primary_err = str(exc)[:100]
+                    interaction = await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=12.5)
+                    reply_text = (interaction.output_text or "").strip() or "Could you rephrase that, Sir?"
+                    if getattr(interaction, "id", None):
+                        _session_interactions[session_id] = interaction.id
+                    return reply_text, "gemini", model, getattr(interaction, "id", None), target_lang
+                except Exception as exc:
+                    kind, msg, cd = _classify_gemini_error(exc)
+                    _model_cooldown_until[model] = time.monotonic() + cd
+                    _model_cooldown_reason[model] = msg
+                    primary_err = msg
+                    if kind == "CONFIGURATION_ERROR":
+                        break
     else:
-        primary_err = "GEMINI_API_KEY not configured"
+        primary_err = "GEMINI_API_KEY is not configured."
 
     # 2. Secondary: NVIDIA NIM API
     if is_nvidia_configured():
         try:
-            nvidia_reply, nvidia_model = _call_nvidia_secondary(message, system_instruction, mode)
-            return nvidia_reply, "nvidia", nvidia_model, None
+            http = _get_http_client()
+            resp = await http.post(
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {NVIDIA_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": DEFAULT_NVIDIA_MODEL,
+                    "messages": _build_nvidia_messages(message, system_instruction, bundle["history"]),
+                    "temperature": 0.65,
+                    "max_tokens": max_tokens,
+                },
+            )
+            resp.raise_for_status()
+            reply = resp.json()["choices"][0]["message"]["content"].strip()
+            return reply, "nvidia", DEFAULT_NVIDIA_MODEL, None, target_lang
         except Exception as exc:
-            secondary_err = str(exc)[:100]
-            reason = f"Gemini: {primary_err} | NVIDIA: {secondary_err}"
+            reason = f"{primary_err} | NVIDIA: {str(exc)[:100]}"
     else:
         reason = primary_err
 
-    # 3. Tertiary: Demo Mode
-    return _demo_fallback_response(message, mode, reason), "demo", model, None
+    return _demo_fallback_response(message, mode, reason), "demo", DEFAULT_GEMINI_MODEL, None, target_lang
 
 
-def stream_ai_reply(
+async def stream_ai_reply_async(
     message: str,
     student_mode: bool = False,
     session_id: str = "default",
     requested_model: Optional[str] = None,
     conversation_mode: str = "normal",
-) -> Generator[Tuple[str, Any], None, None]:
-    """
-    Stream AI reply chunks: yields ('chunk', text) then ('done', metadata_dict).
-    Supports Gemini streaming, NVIDIA NIM SSE streaming, and fast chunked Demo Mode.
-    """
-    settings = get_all_settings()
+) -> AsyncGenerator[Tuple[str, Any], None]:
+    bundle = get_chat_context_bundle(history_limit=8)
+    settings = bundle["settings"]
     mode = "study" if student_mode else (conversation_mode or settings.get("conversation_mode", "normal"))
-    model = requested_model or settings.get("ai_model") or DEFAULT_GEMINI_MODEL
-    if model not in AVAILABLE_MODELS:
-        model = DEFAULT_GEMINI_MODEL
-
-    system_instruction = _build_system_instruction(mode, message, settings.get("preferred_name", ""))
-    contextual_input = _build_context_prompt(message)
+    tier, length_hint = classify_query_tier(message, mode)
+    target_lang = detect_message_language(
+        message,
+        settings.get("preferred_language", "auto_detect"),
+        settings.get("auto_language_detect", "true") == "true",
+    )
+    system_instruction = _build_system_instruction(
+        mode, message, settings.get("preferred_name", ""), bundle["memories"], length_hint, settings, target_lang
+    )
+    contextual_input = _build_context_prompt(message, bundle["history"])
+    max_tokens = 180 if tier == "simple" else (450 if tier == "normal" else 1024)
     primary_err = ""
 
     # 1. Primary: Gemini streaming
     if is_gemini_configured():
-        prev_id = _session_interactions.get(session_id)
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 12000})
-            kwargs: Dict[str, Any] = {
-                "model": model,
-                "input": message if prev_id else contextual_input,
-                "system_instruction": system_instruction,
-                "stream": True,
-            }
-            if prev_id:
-                kwargs["previous_interaction_id"] = prev_id
+        candidates = _candidate_gemini_models(requested_model, settings.get("ai_model", DEFAULT_GEMINI_MODEL), tier)
+        if not candidates:
+            primary_err = "All Gemini models are currently rate-limited."
+        else:
+            client = _get_gemini_client()
+            prev_id = _session_interactions.get(session_id)
+            loop = asyncio.get_running_loop()
 
-            stream = client.interactions.create(**kwargs)
-            full_parts: List[str] = []
-            last_id: Optional[str] = None
-            for event in stream:
-                delta = getattr(event, "output_text", None) or getattr(event, "text", None)
-                if not delta and hasattr(event, "delta"):
-                    delta = getattr(event.delta, "text", None)
-                if delta:
-                    full_parts.append(delta)
-                    yield ("chunk", delta)
-                if getattr(event, "id", None):
-                    last_id = event.id
+            for model in candidates:
+                queue: asyncio.Queue[Optional[Tuple[str, Any]]] = asyncio.Queue()
 
-            if full_parts:
-                if last_id:
-                    _session_interactions[session_id] = last_id
-                yield ("done", {"ai_source": "gemini", "model": model, "interaction_id": last_id, "full_text": "".join(full_parts)})
-                return
-            primary_err = "Empty stream from Gemini"
-        except Exception as exc:
-            primary_err = str(exc)[:100]
+                def _produce(m: str = model):
+                    try:
+                        kwargs: Dict[str, Any] = {
+                            "model": m,
+                            "input": message if prev_id else contextual_input,
+                            "system_instruction": system_instruction,
+                            "stream": True,
+                        }
+                        if prev_id:
+                            kwargs["previous_interaction_id"] = prev_id
+                        stream = client.interactions.create(**kwargs)
+                        for event in stream:
+                            delta = getattr(event, "output_text", None) or getattr(event, "text", None)
+                            if not delta and hasattr(event, "delta"):
+                                delta = getattr(event.delta, "text", None)
+                            if delta:
+                                loop.call_soon_threadsafe(queue.put_nowait, ("chunk", delta))
+                            if getattr(event, "id", None):
+                                loop.call_soon_threadsafe(queue.put_nowait, ("id", event.id))
+                    except Exception as exc:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("err", exc))
+                    finally:
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
+
+                asyncio.create_task(asyncio.to_thread(_produce))
+                full_parts: List[str] = []
+                last_id: Optional[str] = None
+                stream_exc: Optional[Exception] = None
+
+                try:
+                    while True:
+                        item = await asyncio.wait_for(queue.get(), timeout=12.5)
+                        if item is None:
+                            break
+                        kind, val = item
+                        if kind == "chunk":
+                            full_parts.append(val)
+                            yield ("chunk", val)
+                        elif kind == "id":
+                            last_id = val
+                        elif kind == "err":
+                            stream_exc = val
+                except asyncio.TimeoutError as exc:
+                    stream_exc = exc
+
+                if full_parts and stream_exc is None:
+                    if last_id:
+                        _session_interactions[session_id] = last_id
+                    yield ("done", {"ai_source": "gemini", "model": model, "detected_language": target_lang, "full_text": "".join(full_parts)})
+                    return
+
+                err_obj = stream_exc or RuntimeError("Empty stream from Gemini")
+                err_kind, msg, cd = _classify_gemini_error(err_obj)
+                _model_cooldown_until[model] = time.monotonic() + cd
+                _model_cooldown_reason[model] = msg
+                primary_err = msg
+                if err_kind == "CONFIGURATION_ERROR":
+                    break
     else:
-        primary_err = "GEMINI_API_KEY not configured"
+        primary_err = "GEMINI_API_KEY is not configured."
 
-    # 2. Secondary: NVIDIA NIM streaming
+    # 2. Secondary: NVIDIA NIM async streaming
     if is_nvidia_configured():
         try:
+            http = _get_http_client()
             nv_parts: List[str] = []
-            for delta in _stream_nvidia_secondary(message, system_instruction, mode):
-                nv_parts.append(delta)
-                yield ("chunk", delta)
+            async with http.stream(
+                "POST",
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {NVIDIA_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": DEFAULT_NVIDIA_MODEL,
+                    "messages": _build_nvidia_messages(message, system_instruction, bundle["history"]),
+                    "temperature": 0.65,
+                    "max_tokens": max_tokens,
+                    "stream": True,
+                },
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                        delta = chunk["choices"][0].get("delta", {}).get("content")
+                        if delta:
+                            nv_parts.append(delta)
+                            yield ("chunk", delta)
+                    except Exception:
+                        continue
             if nv_parts:
-                yield ("done", {"ai_source": "nvidia", "model": DEFAULT_NVIDIA_MODEL, "interaction_id": None, "full_text": "".join(nv_parts)})
+                yield ("done", {"ai_source": "nvidia", "model": DEFAULT_NVIDIA_MODEL, "detected_language": target_lang, "full_text": "".join(nv_parts)})
                 return
-            reason = f"Gemini: {primary_err} | NVIDIA: Empty stream"
+            reason = f"{primary_err} | NVIDIA: Empty stream"
         except Exception as exc:
-            reason = f"Gemini: {primary_err} | NVIDIA: {str(exc)[:100]}"
+            reason = f"{primary_err} | NVIDIA: {str(exc)[:100]}"
     else:
         reason = primary_err
 
-    # 3. Tertiary: Chunked Demo Mode
     demo_text = _demo_fallback_response(message, mode, reason)
     words = demo_text.split(" ")
-    for i in range(0, len(words), 6):
-        piece = " ".join(words[i : i + 6]) + (" " if i + 6 < len(words) else "")
+    for i in range(0, len(words), 8):
+        piece = " ".join(words[i : i + 8]) + (" " if i + 8 < len(words) else "")
         yield ("chunk", piece)
-    yield ("done", {"ai_source": "demo", "model": model, "interaction_id": None, "full_text": demo_text})
+    yield ("done", {"ai_source": "demo", "model": DEFAULT_GEMINI_MODEL, "detected_language": target_lang, "full_text": demo_text, "error": reason})

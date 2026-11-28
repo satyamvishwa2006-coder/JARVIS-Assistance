@@ -1,3 +1,10 @@
+export type ConnectionState =
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RATE_LIMITED'
+  | 'CONFIGURATION_ERROR'
+  | 'OFFLINE';
+
 export type CoreState =
   | 'IDLE'
   | 'LISTENING'
@@ -95,6 +102,11 @@ export interface JarvisSettings {
   save_chat_history: string;
   student_mode: string;
   conversation_mode: ConversationMode;
+  humour_level: string;
+  emotional_expression: string;
+  preferred_language: 'auto_detect' | 'english' | 'hindi' | 'hinglish';
+  laughter_enabled: string;
+  auto_language_detect: string;
   ai_model: string;
   theme: string;
   default_city: string;
@@ -110,4 +122,15 @@ export interface ToastItem {
   id: string;
   title: string;
   type: 'info' | 'success' | 'warning' | 'error';
+}
+
+export interface PerformanceMetrics {
+  sttMs: number | null;
+  firstTokenMs: number | null;
+  firstAudioMs: number | null;
+  aiTotalMs: number | null;
+  totalDurationMs: number | null;
+  model: string;
+  aiSource: string;
+  error: string | null;
 }

@@ -28,7 +28,7 @@ interface SpeechRecognitionInstance {
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
 
 export function useSpeechRecognition(
-  onFinalTranscript: (text: string) => void,
+  onFinalTranscript: (text: string, sttMs: number | null) => void,
   options?: { wakeWordEnabled?: boolean; isSpeaking?: boolean }
 ) {
   const getCtor = (): SpeechRecognitionCtor | null => {
@@ -51,6 +51,7 @@ export function useSpeechRecognition(
   const onFinalRef = useRef(onFinalTranscript);
   onFinalRef.current = onFinalTranscript;
   const lastTranscriptRef = useRef<{ text: string; ts: number }>({ text: '', ts: 0 });
+  const listenStartRef = useRef<number | null>(null);
 
   const stopListening = useCallback(() => {
     if (recognitionRef.current) {
@@ -112,6 +113,7 @@ export function useSpeechRecognition(
       recognition.lang = 'en-US';
 
       recognition.onstart = () => {
+        listenStartRef.current = performance.now();
         setIsListening(true);
         setMicPermission('granted');
       };
@@ -130,14 +132,16 @@ export function useSpeechRecognition(
         setInterimText(interim);
         const clean = finalTranscript.trim();
         if (clean) {
-          // Deduplicate rapid duplicate browser recognition events
           const now = Date.now();
           if (lastTranscriptRef.current.text === clean && now - lastTranscriptRef.current.ts < 1200) {
             return;
           }
           lastTranscriptRef.current = { text: clean, ts: now };
+          const sttMs =
+            listenStartRef.current !== null ? Math.round(performance.now() - listenStartRef.current) : null;
+          listenStartRef.current = null;
           setInterimText('');
-          onFinalRef.current(clean);
+          onFinalRef.current(clean, sttMs);
         }
       };
 
@@ -210,7 +214,7 @@ export function useSpeechRecognition(
             // ignore
           }
           if (event.results[i].isFinal && afterWake.length > 2) {
-            onFinalRef.current(afterWake);
+            onFinalRef.current(afterWake, null);
           } else {
             startListening();
           }

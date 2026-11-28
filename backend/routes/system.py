@@ -5,23 +5,31 @@ from fastapi import APIRouter
 from config.settings import ALLOWLISTED_APPS, DEFAULT_GEMINI_MODEL, is_gemini_configured, is_nvidia_configured
 from database.db import add_activity_log, list_activity_logs
 from models.schemas import DesktopActionRequest
+from services.ai_service import check_gemini_health
 from services.system_service import execute_desktop_action, get_system_info
 
 router = APIRouter(prefix="/api", tags=["system"])
 
 
 @router.get("/health")
-def health_check():
-    """Return backend health, Gemini/NVIDIA key configuration status, and active model."""
-    gem_ok = is_gemini_configured()
-    nv_ok = is_nvidia_configured()
+async def health_check(live: bool = False):
+    """Return real backend & Gemini API health: CONNECTED | RATE_LIMITED | CONFIGURATION_ERROR | OFFLINE."""
+    health = await check_gemini_health(force=live)
+    conn_state = health["connection_state"]
+    ai_mode = (
+        "gemini"
+        if conn_state == "CONNECTED"
+        else ("nvidia" if health.get("nvidia_configured") else "demo")
+    )
     return {
         "status": "online",
         "service": "JARVIS AI Backend",
-        "gemini_configured": gem_ok,
-        "nvidia_configured": nv_ok,
-        "default_model": DEFAULT_GEMINI_MODEL,
-        "ai_mode": "gemini" if gem_ok else ("nvidia" if nv_ok else "demo"),
+        "connection_state": conn_state,
+        "gemini_configured": health["gemini_configured"],
+        "nvidia_configured": health["nvidia_configured"],
+        "default_model": health["active_model"],
+        "ai_mode": ai_mode,
+        "message": health["message"],
     }
 
 

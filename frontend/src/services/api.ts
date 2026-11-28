@@ -10,7 +10,7 @@ import type {
   WeatherData,
 } from '../types/jarvis';
 
-const API_BASE = '/api';
+const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '/api';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -29,17 +29,20 @@ export interface StreamDoneMeta {
   model: string;
   conversation_mode: string;
   action?: Record<string, unknown> | null;
+  error?: string | null;
 }
 
 export const jarvisApi = {
-  health: () =>
+  health: (live = false) =>
     request<{
       status: string;
+      connection_state: 'CONNECTED' | 'RATE_LIMITED' | 'CONFIGURATION_ERROR' | 'OFFLINE';
       gemini_configured: boolean;
       nvidia_configured?: boolean;
       default_model: string;
       ai_mode: string;
-    }>('/health'),
+      message?: string;
+    }>(`/health${live ? '?live=true' : ''}`),
 
   chat: (message: string, student_mode: boolean, model?: string, conversation_mode: ConversationMode = 'normal') =>
     request<{
@@ -105,6 +108,7 @@ export const jarvisApi = {
             model?: string;
             conversation_mode?: string;
             action?: Record<string, unknown> | null;
+            error?: string | null;
           };
           if (parsed.type === 'chunk' && parsed.text) {
             onChunk(parsed.text);
@@ -114,6 +118,7 @@ export const jarvisApi = {
               model: parsed.model || doneMeta.model,
               conversation_mode: parsed.conversation_mode || doneMeta.conversation_mode,
               action: parsed.action ?? null,
+              error: parsed.error ?? null,
             };
           }
         } catch {
@@ -174,6 +179,15 @@ export const jarvisApi = {
     }>('/settings', {
       method: 'POST',
       body: JSON.stringify(updates),
+    }),
+  resetSettings: () =>
+    request<{
+      settings: JarvisSettings;
+      available_models: string[];
+      gemini_configured: boolean;
+      nvidia_configured?: boolean;
+    }>('/settings/reset', {
+      method: 'POST',
     }),
 
   getWeather: (city: string) => request<WeatherData>(`/weather?city=${encodeURIComponent(city)}`),

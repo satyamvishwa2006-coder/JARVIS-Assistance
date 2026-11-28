@@ -3,8 +3,24 @@
  * Removes Markdown syntax, skips fenced code blocks, replaces URLs,
  * and smooths technical abbreviations so speech sounds natural.
  */
-export function formatForSpeech(rawText: string, readCode = false): string {
+export function detectTextLanguage(text: string): 'hindi' | 'hinglish' | 'english' {
+  if (/[\u0900-\u097F]/.test(text)) {
+    return 'hindi';
+  }
+  const lower = text.toLowerCase();
+  const cues = /\b(kya|hai|hain|kaise|samjhao|batao|bhai|yaar|karo|nahi|haan|mujhe|mera|meri|accha|theek|kyun|matlab)\b/;
+  if (cues.test(lower)) {
+    return 'hinglish';
+  }
+  return 'english';
+}
+
+export function formatForSpeech(rawText: string, readCode = false, laughterEnabled = true): string {
   let text = rawText;
+
+  if (!laughterEnabled) {
+    text = text.replace(/\b(heh|haha|hehe|chuckles?)\b[,!]?\s*/gi, '');
+  }
 
   // Replace fenced code blocks unless explicitly requested
   if (!readCode) {
@@ -39,8 +55,8 @@ export function formatForSpeech(rawText: string, readCode = false): string {
 }
 
 /**
- * Extract complete sentences from a streaming text buffer so TTS can begin
- * speaking before the entire response finishes generating.
+ * Extract complete sentences (or early long clauses) from a streaming text buffer
+ * so TTS can begin speaking as soon as the first natural phrase is ready.
  */
 export function extractSpeakableSentences(buffer: string): {
   ready: string[];
@@ -49,17 +65,18 @@ export function extractSpeakableSentences(buffer: string): {
   const ready: string[] = [];
   let rest = buffer;
 
-  // Match sentence endings (. ! ? \n) followed by whitespace
-  const regex = /^([\s\S]*?[.!?])(?:\s+|$)/;
+  // Match sentence endings (. ! ?) or early clause breaks (, ; :) after 32+ chars
+  const sentenceRegex = /^([\s\S]*?[.!?])(?:\s+|$)/;
+  const clauseRegex = /^([\s\S]{32,}?[,;:])(?:\s+|$)/;
+
   while (true) {
-    const match = rest.match(regex);
+    const match = rest.match(sentenceRegex) || (ready.length === 0 ? rest.match(clauseRegex) : null);
     if (!match) break;
-    const sentence = match[1].trim();
-    // Avoid splitting on tiny fragments like "1." or "Dr."
-    if (sentence.length < 18 && rest.length > sentence.length + 1) {
+    const chunk = match[1].trim();
+    if (chunk.length < 14 && rest.length > chunk.length + 1) {
       break;
     }
-    ready.push(sentence);
+    ready.push(chunk);
     rest = rest.slice(match[0].length);
   }
 

@@ -69,6 +69,26 @@ Double-click `start-jarvis.bat` after installing dependencies.
 
 ---
 
+## Production Deployment
+
+### Backend (Render / Railway / Fly.io / VPS)
+1. Set environment variables on your host:
+   - `GEMINI_API_KEY` (required for live Gemini AI)
+   - `GEMINI_MODEL=gemini-3.5-flash-lite`
+   - `NVIDIA_API_KEY` (optional secondary fallback)
+   - `NVIDIA_MODEL=nvidia/nemotron-3.5-bolt-e4b`
+   - `CORS_ORIGINS=https://your-frontend-domain.com`
+2. Start the production server from `backend/`:
+   ```bash
+   uvicorn main:app --host 0.0.0.0 --port $PORT
+   ```
+
+### Frontend (Vercel / Netlify / Cloudflare Pages)
+1. Set `VITE_API_BASE_URL=https://your-backend-domain.com/api` in your frontend build environment.
+2. Build command: `npm run build` (outputs static files to `frontend/dist/`).
+
+---
+
 ## Troubleshooting & Known Limitations
 - **Microphone not working**: Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition`) works best in Chrome and Edge on `localhost` or HTTPS. Firefox and some mobile browsers do not support it—use the text input fallback.
 - **Battery shows "Unavailable on this device"**: Desktop PCs without a battery report `None` from `psutil`, so JARVIS displays it honestly instead of faking a percentage.

@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Cpu, Globe, Mic, Power, Settings, ShieldCheck, WifiOff } from 'lucide-react';
-import type { ConversationMode } from '../types/jarvis';
+import type { ConnectionState, ConversationMode } from '../types/jarvis';
 
 interface StatusBarProps {
-  backendOnline: boolean;
+  connectionState: ConnectionState;
+  connectionMessage?: string;
   aiMode: string;
   aiModel: string;
   internetConnected: boolean | null;
@@ -27,7 +28,8 @@ const MODES: Array<{ key: ConversationMode; label: string }> = [
 ];
 
 export function StatusBar({
-  backendOnline,
+  connectionState,
+  connectionMessage,
   aiMode,
   aiModel,
   internetConnected,
@@ -73,14 +75,29 @@ export function StatusBar({
       {/* Live Status Indicators */}
       <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
         <span
+          title={connectionMessage || connectionState}
           className={`px-2.5 py-1 rounded-md border flex items-center gap-1.5 ${
-            backendOnline
+            connectionState === 'CONNECTED'
               ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300'
+              : connectionState === 'CONNECTING'
+              ? 'border-cyan-500/40 bg-cyan-950/30 text-cyan-300'
+              : connectionState === 'RATE_LIMITED'
+              ? 'border-amber-500/40 bg-amber-950/30 text-amber-300'
               : 'border-red-500/40 bg-red-950/30 text-red-300'
           }`}
         >
-          <span className={`w-2 h-2 rounded-full ${backendOnline ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'}`} />
-          {backendOnline ? 'JARVIS ONLINE' : 'SYSTEM OFFLINE'}
+          <span
+            className={`w-2 h-2 rounded-full ${
+              connectionState === 'CONNECTED'
+                ? 'bg-emerald-400 animate-pulse'
+                : connectionState === 'CONNECTING'
+                ? 'bg-cyan-400 animate-ping'
+                : connectionState === 'RATE_LIMITED'
+                ? 'bg-amber-400'
+                : 'bg-red-400'
+            }`}
+          />
+          {connectionState.replace('_', ' ')}
         </span>
 
         <span className="px-2.5 py-1 rounded-md border border-cyan-500/30 bg-slate-900/70 text-cyan-200 flex items-center gap-1.5">

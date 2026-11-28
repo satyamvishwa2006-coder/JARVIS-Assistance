@@ -17,17 +17,20 @@ import { MemoryPanel } from './components/MemoryPanel';
 import { WeatherPanel } from './components/WeatherPanel';
 import { TimerStopwatch } from './components/TimerStopwatch';
 import { ActivityLog } from './components/ActivityLog';
+import { PerformancePanel } from './components/PerformancePanel';
 import { SettingsModal } from './components/SettingsModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import type {
   ActivityLogItem,
   ChatMessage,
+  ConnectionState,
   ConversationMode,
   CoreState,
   JarvisSettings,
   MemoryItem,
   NoteItem,
   PendingConfirmation,
+  PerformanceMetrics,
   SystemInfo,
   TaskItem,
   ToastItem,
@@ -48,6 +51,11 @@ const DEFAULT_SETTINGS: JarvisSettings = {
   save_chat_history: 'true',
   student_mode: 'false',
   conversation_mode: 'normal',
+  humour_level: '65',
+  emotional_expression: '75',
+  preferred_language: 'auto_detect',
+  laughter_enabled: 'true',
+  auto_language_detect: 'true',
   ai_model: 'gemini-4-hydrogen',
   theme: 'cyan-hud',
   default_city: '',
@@ -67,7 +75,9 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [shuttingDown, setShuttingDown] = useState(false);
   const [backendOnline, setBackendOnline] = useState(false);
-  const [aiMode, setAiMode] = useState('demo');
+  const [connectionState, setConnectionState] = useState<ConnectionState>('CONNECTING');
+  const [connectionMessage, setConnectionMessage] = useState('Checking Gemini API...');
+  const [aiMode, setAiMode] = useState('gemini');
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [nvidiaConfigured, setNvidiaConfigured] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[]>(['gemini-4-hydrogen']);
@@ -88,6 +98,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [perfMetrics, setPerfMetrics] = useState<PerformanceMetrics | null>(null);
 
   const weatherInputRef = useRef<HTMLDivElement | null>(null);
   const notesRef = useRef<HTMLDivElement | null>(null);
@@ -158,9 +169,12 @@ export default function App() {
   // Boot load
   useEffect(() => {
     const boot = async () => {
+      setConnectionState('CONNECTING');
       try {
         const health = await jarvisApi.health();
         setBackendOnline(health.status === 'online');
+        setConnectionState(health.connection_state || 'OFFLINE');
+        setConnectionMessage(health.message || '');
         setAiMode(health.ai_mode);
         setGeminiConfigured(health.gemini_configured);
         setNvidiaConfigured(Boolean(health.nvidia_configured));
@@ -172,6 +186,8 @@ export default function App() {
         await Promise.all([refreshData(), refreshSystemInfo()]);
       } catch {
         setBackendOnline(false);
+        setConnectionState('OFFLINE');
+        setConnectionMessage('Cannot reach JARVIS backend.');
         addToast('Cannot reach JARVIS backend on port 8000.', 'error');
       }
     };
@@ -185,11 +201,11 @@ export default function App() {
     return () => clearInterval(timer);
   }, [backendOnline, shuttingDown, refreshSystemInfo]);
 
-  const handleSendRef = useRef<(text: string) => void>(() => {});
+  const handleSendRef = useRef<(text: string, sttMs?: number | null) => void>(() => {});
 
   const speech = useSpeechRecognition(
-    (transcript) => {
-      handleSendRef.current(transcript);
+    (transcript, sttMs) => {
+      handleSendRef.current(transcript, sttMs);
     },
     { wakeWordEnabled, isSpeaking: tts.isSpeaking }
   );
@@ -229,8 +245,7 @@ export default function App() {
   }, [speech, tts]);
 
   const handleSend = useCallback(
-    async (text: string) => {
-      // Cancel any in-flight generation or speech before starting a new turn
+    async (text: string, sttMs: number | null = null) => {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
@@ -238,11 +253,24 @@ export default function App() {
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      const reqStart = performance.now();
+      let firstTokenMs: number | null = null;
+      let firstAudioMs: number | null = null;
 
       const userMsg: ChatMessage = { id: `u-${Date.now()}`, role: 'user', content: text };
       const assistantId = `a-${Date.now()}`;
       setMessages((prev) => [...prev, userMsg, { id: assistantId, role: 'assistant', content: '' }]);
       setIsProcessing(true);
+      setPerfMetrics({
+        sttMs,
+        firstTokenMs: null,
+        firstAudioMs: null,
+        aiTotalMs: null,
+        totalDurationMs: null,
+        model: settings.ai_model,
+        aiSource: 'streaming',
+        error: null,
+      });
 
       let accumulated = '';
       let speechBuffer = '';
@@ -253,12 +281,23 @@ export default function App() {
         rate: parseFloat(settings.voice_rate || '1.0'),
         volume: parseFloat(settings.voice_volume || '1.0'),
         muted,
+        laughterEnabled: settings.laughter_enabled !== 'false',
+        onFirstAudioStart: () => {
+          firstAudioMs = Math.round(performance.now() - reqStart);
+          setPerfMetrics((prev) => (prev ? { ...prev, firstAudioMs } : prev));
+        },
         onAllDone: () => {
+          const totalDurationMs = Math.round(performance.now() - reqStart);
+          setPerfMetrics((prev) => (prev ? { ...prev, totalDurationMs } : prev));
           if (autoListen && speech.supported && !controller.signal.aborted) {
             speech.startListening();
           }
         },
       };
+
+      if (speakEnabledNow) {
+        tts.beginTurnSpeech(speakOpts);
+      }
 
       try {
         const meta = await jarvisApi.chatStream(
@@ -270,6 +309,10 @@ export default function App() {
           },
           (chunk) => {
             if (controller.signal.aborted) return;
+            if (firstTokenMs === null) {
+              firstTokenMs = Math.round(performance.now() - reqStart);
+              setPerfMetrics((prev) => (prev ? { ...prev, firstTokenMs } : prev));
+            }
             accumulated += chunk;
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, content: accumulated } : m))
@@ -289,13 +332,32 @@ export default function App() {
 
         if (controller.signal.aborted) return;
 
+        const aiTotalMs = Math.round(performance.now() - reqStart);
         setBackendOnline(true);
+        if (meta.ai_source === 'gemini') {
+          setConnectionState('CONNECTED');
+          setAiMode('gemini');
+        } else if (meta.ai_source === 'nvidia') {
+          setAiMode('nvidia');
+        } else if (meta.ai_source === 'demo') {
+          setAiMode('demo');
+        }
         setMessages((prev) =>
           prev.map((m) => (m.id === assistantId ? { ...m, ai_source: meta.ai_source } : m))
         );
         tts.setLastSpokenText(accumulated);
 
-        // Flush any remaining unspoken text
+        setPerfMetrics((prev) => ({
+          sttMs,
+          firstTokenMs: firstTokenMs ?? aiTotalMs,
+          firstAudioMs: prev?.firstAudioMs ?? firstAudioMs,
+          aiTotalMs,
+          totalDurationMs: speakEnabledNow ? prev?.totalDurationMs ?? null : aiTotalMs,
+          model: meta.model,
+          aiSource: meta.ai_source,
+          error: meta.error ?? null,
+        }));
+
         if (speakEnabledNow && speechBuffer.trim()) {
           tts.enqueueChunk(speechBuffer.trim(), speakOpts);
         } else if (!speakEnabledNow && autoListen && speech.supported) {
@@ -331,6 +393,7 @@ export default function App() {
         }
         const msg = err instanceof Error ? err.message : 'Request failed';
         addToast(`Error: ${msg}`, 'error');
+        setPerfMetrics((prev) => (prev ? { ...prev, error: msg, aiSource: 'error' } : prev));
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId
@@ -455,8 +518,14 @@ export default function App() {
       />
 
       <div className="max-w-[1440px] mx-auto p-3 sm:p-5 space-y-4 relative z-10">
+        {aiMode === 'demo' && backendOnline && (
+          <div className="px-4 py-2 rounded-lg border border-amber-500/40 bg-amber-950/40 text-amber-200 font-mono text-xs flex items-center justify-between gap-2">
+            <span>Demo / Fallback Mode active: {connectionMessage || 'Live AI providers unavailable.'}</span>
+          </div>
+        )}
         <StatusBar
-          backendOnline={backendOnline}
+          connectionState={connectionState}
+          connectionMessage={connectionMessage}
           aiMode={aiMode}
           aiModel={settings.ai_model}
           internetConnected={sysInfo?.internet_connected ?? null}
@@ -475,9 +544,10 @@ export default function App() {
 
         {/* Main 3-Column Futuristic HUD */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          {/* Left Column: System Diagnostics + Activity + Timers */}
+          {/* Left Column: System Diagnostics + Latency + Timers + Activity */}
           <div className="lg:col-span-3 space-y-4 order-2 lg:order-1">
             <SystemMonitor info={sysInfo} loading={sysLoading} onRefresh={refreshSystemInfo} />
+            <PerformancePanel metrics={perfMetrics} />
             <TimerStopwatch
               timers={timerHook.timers}
               onRemoveTimer={timerHook.removeTimer}
@@ -642,6 +712,15 @@ export default function App() {
         voices={tts.voices}
         onClose={() => setSettingsOpen(false)}
         onUpdate={handleUpdateSettings}
+        onResetDefaults={async () => {
+          try {
+            const res = await jarvisApi.resetSettings();
+            setSettings(res.settings);
+            addToast('Settings reset to defaults (65% Humour, 75% Empathy, Auto Detect)', 'success');
+          } catch {
+            addToast('Failed to reset settings', 'error');
+          }
+        }}
         onPreviewVoice={() =>
           tts.speakFull('All systems are operational, Sir. How may I assist you?', {
             voiceName: settings.voice_name,

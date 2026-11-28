@@ -13,6 +13,31 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+DEFAULT_SETTINGS: Dict[str, str] = {
+    "voice_enabled": "true",
+    "voice_rate": "1.0",
+    "voice_volume": "1.0",
+    "voice_name": "",
+    "muted": "false",
+    "auto_listen": "false",
+    "wake_word_enabled": "false",
+    "startup_greeting": "true",
+    "shutdown_greeting": "true",
+    "preferred_name": "",
+    "save_chat_history": "true",
+    "student_mode": "false",
+    "conversation_mode": "normal",
+    "humour_level": "65",
+    "emotional_expression": "75",
+    "preferred_language": "auto_detect",
+    "laughter_enabled": "true",
+    "auto_language_detect": "true",
+    "ai_model": DEFAULT_GEMINI_MODEL,
+    "theme": "cyan-hud",
+    "default_city": "",
+}
+
+
 def init_db() -> None:
     """Initialize SQLite tables and default settings."""
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -66,25 +91,7 @@ def init_db() -> None:
             """
         )
 
-        default_settings = {
-            "voice_enabled": "true",
-            "voice_rate": "1.0",
-            "voice_volume": "1.0",
-            "voice_name": "",
-            "muted": "false",
-            "auto_listen": "false",
-            "wake_word_enabled": "false",
-            "startup_greeting": "true",
-            "shutdown_greeting": "true",
-            "preferred_name": "",
-            "save_chat_history": "true",
-            "student_mode": "false",
-            "conversation_mode": "normal",
-            "ai_model": DEFAULT_GEMINI_MODEL,
-            "theme": "cyan-hud",
-            "default_city": "",
-        }
-        for key, value in default_settings.items():
+        for key, value in DEFAULT_SETTINGS.items():
             cursor.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                 (key, value),
@@ -94,13 +101,33 @@ def init_db() -> None:
 
 @contextmanager
 def get_connection():
-    """Yield a SQLite connection with Row factory enabled."""
+    """Yield a SQLite connection with Row factory and WAL mode enabled."""
     conn = sqlite3.connect(str(DATABASE_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     try:
         yield conn
     finally:
         conn.close()
+
+
+def get_chat_context_bundle(history_limit: int = 8) -> Dict[str, Any]:
+    """Fetch settings, recent chat history, and memories in a single SQLite connection."""
+    with get_connection() as conn:
+        settings_rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        history_rows = conn.execute(
+            "SELECT id, role, content, mode, ai_source, created_at FROM chat_history ORDER BY id DESC LIMIT ?",
+            (history_limit,),
+        ).fetchall()
+        memory_rows = conn.execute(
+            "SELECT id, category, content, created_at FROM memories ORDER BY id DESC"
+        ).fetchall()
+    return {
+        "settings": {r["key"]: r["value"] for r in settings_rows},
+        "history": [dict(r) for r in reversed(history_rows)],
+        "memories": [dict(r) for r in memory_rows],
+    }
 
 
 # --- Tasks ---
@@ -275,6 +302,11 @@ def update_settings(updates: Dict[str, Any]) -> Dict[str, str]:
             )
         conn.commit()
     return get_all_settings()
+
+
+def reset_settings_to_defaults() -> Dict[str, str]:
+    """Reset all settings back to their default values."""
+    return update_settings(DEFAULT_SETTINGS)
 
 
 # --- Activity Logs ---

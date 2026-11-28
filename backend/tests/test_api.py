@@ -95,3 +95,50 @@ def test_notes_and_memory_crud():
         mem_id = mem.json()["memory"]["id"]
         assert client.delete(f"/api/memory/{mem_id}").status_code == 200
 
+
+def test_personality_defaults_persistence_and_reset():
+    with TestClient(app) as client:
+        reset_resp = client.post("/api/settings/reset")
+        assert reset_resp.status_code == 200
+        defaults = reset_resp.json()["settings"]
+        assert defaults["humour_level"] == "65"
+        assert defaults["emotional_expression"] == "75"
+        assert defaults["preferred_language"] == "auto_detect"
+        assert defaults["laughter_enabled"] == "true"
+        assert defaults["auto_language_detect"] == "true"
+
+        upd = client.post(
+            "/api/settings",
+            json={"humour_level": 85, "emotional_expression": 90, "preferred_language": "hinglish"},
+        )
+        assert upd.status_code == 200
+        saved = client.get("/api/settings").json()["settings"]
+        assert saved["humour_level"] == "85"
+        assert saved["emotional_expression"] == "90"
+        assert saved["preferred_language"] == "hinglish"
+
+        # Restore defaults
+        client.post("/api/settings/reset")
+
+
+def test_auto_language_detection_and_chat():
+    from services.ai_service import detect_message_language
+
+    assert detect_message_language("What is RAM?", "auto_detect", True) == "english"
+    assert detect_message_language("कृपया बताइए कि RAM क्या है?", "auto_detect", True) == "hindi"
+    assert detect_message_language("Bhai CPU kya hota hai samjhao", "auto_detect", True) == "hinglish"
+    assert detect_message_language("Explain AI in Hindi", "auto_detect", True) == "hindi"
+
+    with TestClient(app) as client:
+        r_en = client.post("/api/chat", json={"message": "What is 2 + 2?", "conversation_mode": "quick"})
+        assert r_en.status_code == 200
+        assert r_en.json()["detected_language"] == "english"
+
+        r_hi = client.post("/api/chat", json={"message": "कृपया एक छोटा उदाहरण दें", "conversation_mode": "quick"})
+        assert r_hi.status_code == 200
+        assert r_hi.json()["detected_language"] == "hindi"
+
+        r_hg = client.post("/api/chat", json={"message": "Bhai RAM kya hai samjhao", "conversation_mode": "quick"})
+        assert r_hg.status_code == 200
+        assert r_hg.json()["detected_language"] == "hinglish"
+

@@ -1,4 +1,5 @@
-import { X, ShieldAlert, Volume2, Brain, Trash2, Play } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { X, ShieldAlert, Volume2, Brain, Trash2, Play, RotateCcw, Smile } from 'lucide-react';
 import type { ConversationMode, JarvisSettings } from '../types/jarvis';
 
 interface SettingsModalProps {
@@ -10,6 +11,7 @@ interface SettingsModalProps {
   voices: SpeechSynthesisVoice[];
   onClose: () => void;
   onUpdate: (updates: Partial<Record<keyof JarvisSettings, string | boolean | number>>) => void;
+  onResetDefaults: () => void;
   onPreviewVoice: () => void;
   onClearChat: () => void;
   onClearMemory: () => void;
@@ -24,10 +26,19 @@ export function SettingsModal({
   voices,
   onClose,
   onUpdate,
+  onResetDefaults,
   onPreviewVoice,
   onClearChat,
   onClearMemory,
 }: SettingsModalProps) {
+  const [humourVal, setHumourVal] = useState(parseInt(settings.humour_level || '65', 10));
+  const [empathyVal, setEmpathyVal] = useState(parseInt(settings.emotional_expression || '75', 10));
+
+  useEffect(() => {
+    setHumourVal(parseInt(settings.humour_level || '65', 10));
+    setEmpathyVal(parseInt(settings.emotional_expression || '75', 10));
+  }, [settings.humour_level, settings.emotional_expression]);
+
   if (!open) return null;
 
   const voiceEnabled = settings.voice_enabled === 'true';
@@ -36,6 +47,8 @@ export function SettingsModal({
   const wakeWordEnabled = settings.wake_word_enabled === 'true';
   const startupGreeting = settings.startup_greeting !== 'false';
   const shutdownGreeting = settings.shutdown_greeting !== 'false';
+  const laughterEnabled = settings.laughter_enabled !== 'false';
+  const autoLangDetect = settings.auto_language_detect !== 'false';
   const saveChat = settings.save_chat_history === 'true';
   const voiceRate = parseFloat(settings.voice_rate || '1.0');
   const voiceVolume = parseFloat(settings.voice_volume || '1.0');
@@ -127,6 +140,94 @@ export function SettingsModal({
               className="w-full bg-slate-900 border border-cyan-500/30 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-100"
             />
           </div>
+        </div>
+
+        {/* Personality & Language Controls */}
+        <div className="space-y-3 border-t border-cyan-500/15 pt-3">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-xs font-mono text-cyan-300">
+              <Smile className="w-4 h-4" />
+              Personality & Language
+            </span>
+            <button
+              type="button"
+              onClick={onResetDefaults}
+              className="px-2.5 py-1 rounded bg-slate-900 border border-cyan-500/30 text-slate-300 hover:text-cyan-200 text-[11px] font-mono flex items-center gap-1"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Reset Defaults
+            </button>
+          </div>
+
+          <div>
+            <div className="flex justify-between text-xs font-mono text-slate-300 mb-1">
+              <span>Humour Level</span>
+              <span className="text-cyan-300">{humourVal}%</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value={humourVal}
+              onChange={(e) => setHumourVal(parseInt(e.target.value, 10))}
+              onMouseUp={() => onUpdate({ humour_level: humourVal })}
+              onTouchEnd={() => onUpdate({ humour_level: humourVal })}
+              className="w-full accent-cyan-400"
+            />
+          </div>
+
+          <div>
+            <div className="flex justify-between text-xs font-mono text-slate-300 mb-1">
+              <span>Emotional Expression</span>
+              <span className="text-cyan-300">{empathyVal}%</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value={empathyVal}
+              onChange={(e) => setEmpathyVal(parseInt(e.target.value, 10))}
+              onMouseUp={() => onUpdate({ emotional_expression: empathyVal })}
+              onTouchEnd={() => onUpdate({ emotional_expression: empathyVal })}
+              className="w-full accent-cyan-400"
+            />
+          </div>
+
+          <div>
+            <span className="block text-[11px] font-mono text-slate-400 mb-1">Preferred Language</span>
+            <select
+              value={settings.preferred_language || 'auto_detect'}
+              onChange={(e) => onUpdate({ preferred_language: e.target.value })}
+              className="w-full bg-slate-900 border border-cyan-500/30 rounded-lg px-2.5 py-2 text-xs font-mono text-slate-100"
+            >
+              <option value="auto_detect">Auto Detect (English / Hindi / Hinglish)</option>
+              <option value="english">English</option>
+              <option value="hindi">Hindi</option>
+              <option value="hinglish">Hinglish</option>
+            </select>
+          </div>
+
+          <label className="flex items-center justify-between text-xs font-mono text-slate-200">
+            <span>Enable Subtle Laughter</span>
+            <input
+              type="checkbox"
+              checked={laughterEnabled}
+              onChange={(e) => onUpdate({ laughter_enabled: e.target.checked })}
+              className="accent-cyan-400 w-4 h-4"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-xs font-mono text-slate-200">
+            <span>Automatic Language Detection</span>
+            <input
+              type="checkbox"
+              checked={autoLangDetect}
+              onChange={(e) => onUpdate({ auto_language_detect: e.target.checked })}
+              className="accent-cyan-400 w-4 h-4"
+            />
+          </label>
         </div>
 
         {/* Voice & Speech Settings */}

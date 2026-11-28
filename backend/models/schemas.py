@@ -18,6 +18,7 @@ class ChatResponse(BaseModel):
     model: str
     student_mode: bool
     conversation_mode: str = "normal"
+    detected_language: str = "english"
     interaction_id: Optional[str] = None
     action: Optional[Dict[str, Any]] = None
 
@@ -70,6 +71,11 @@ class SettingsUpdate(BaseModel):
     save_chat_history: Optional[bool] = None
     student_mode: Optional[bool] = None
     conversation_mode: Optional[str] = Field(default=None, pattern="^(normal|study|deep_think|quick|companion)$")
+    humour_level: Optional[int] = Field(default=None, ge=0, le=100)
+    emotional_expression: Optional[int] = Field(default=None, ge=0, le=100)
+    preferred_language: Optional[str] = Field(default=None, pattern="^(auto_detect|english|hindi|hinglish)$")
+    laughter_enabled: Optional[bool] = None
+    auto_language_detect: Optional[bool] = None
     ai_model: Optional[str] = None
     theme: Optional[str] = None
     default_city: Optional[str] = None
