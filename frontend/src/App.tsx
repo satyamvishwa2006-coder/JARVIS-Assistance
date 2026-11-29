@@ -207,7 +207,11 @@ export default function App() {
     (transcript, sttMs) => {
       handleSendRef.current(transcript, sttMs);
     },
-    { wakeWordEnabled, isSpeaking: tts.isSpeaking }
+    {
+      wakeWordEnabled,
+      isSpeaking: tts.isSpeaking,
+      preferredLanguage: settings.preferred_language || 'auto_detect',
+    }
   );
 
   // Automatic spoken greeting once startup sequence completes
@@ -377,11 +381,22 @@ export default function App() {
             addToast('Stopwatch started', 'info');
           } else if (act.type === 'weather_data' && act.weather) {
             setWeather(act.weather as WeatherData);
+          } else if (act.type === 'stop_all') {
+            tts.stopSpeaking();
+            timerHook.pauseStopwatch();
           } else if (act.type === 'confirm_desktop_action') {
             setPendingConfirm({
               action_type: act.action_type as 'open_app' | 'open_folder',
               target: String(act.target),
               message: String(act.message),
+            });
+          } else if (act.type === 'confirm_pc_action') {
+            setPendingConfirm({
+              action_type: 'pc_action',
+              target: String(act.action || 'pc_action'),
+              message: String(act.message),
+              pcAction: String(act.action),
+              pcParams: (act.params as Record<string, unknown>) || {},
             });
           }
         }
@@ -464,10 +479,13 @@ export default function App() {
 
   const handleConfirmDesktop = async () => {
     if (!pendingConfirm) return;
-    const { action_type, target } = pendingConfirm;
+    const { action_type, target, pcAction, pcParams } = pendingConfirm;
     setPendingConfirm(null);
     try {
-      const res = await jarvisApi.desktopAction(action_type, target, true);
+      const res =
+        action_type === 'pc_action' && pcAction
+          ? await jarvisApi.pcAction(pcAction, pcParams || {}, true)
+          : await jarvisApi.desktopAction(action_type as 'open_app' | 'open_folder', target, true);
       addToast(res.message, res.success ? 'success' : 'error');
       await refreshData();
     } catch {

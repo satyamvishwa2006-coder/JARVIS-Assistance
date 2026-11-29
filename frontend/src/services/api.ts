@@ -144,6 +144,15 @@ export const jarvisApi = {
       method: 'POST',
       body: JSON.stringify({ action_type, target, confirmed }),
     }),
+  pcAction: (action: string, params: Record<string, unknown> = {}, confirmed = false) =>
+    request<{
+      success: boolean;
+      requires_confirmation?: boolean;
+      message: string;
+    }>('/pc-action', {
+      method: 'POST',
+      body: JSON.stringify({ action, params, confirmed }),
+    }),
 
   getTasks: () => request<{ tasks: TaskItem[] }>('/tasks'),
   createTask: (title: string, priority: 'low' | 'normal' | 'high' = 'normal') =>

@@ -4,8 +4,9 @@ from fastapi import APIRouter
 
 from config.settings import ALLOWLISTED_APPS, DEFAULT_GEMINI_MODEL, is_gemini_configured, is_nvidia_configured
 from database.db import add_activity_log, list_activity_logs
-from models.schemas import DesktopActionRequest
+from models.schemas import DesktopActionRequest, PCActionRequest
 from services.ai_service import check_gemini_health
+from services.pc_control import execute_pc_action
 from services.system_service import execute_desktop_action, get_system_info
 
 router = APIRouter(prefix="/api", tags=["system"])
@@ -47,6 +48,19 @@ def desktop_action(req: DesktopActionRequest):
         add_activity_log(
             "Desktop Action",
             f"{req.action_type}:{req.target}",
+            "success" if result.get("success") else "error",
+        )
+    return result
+
+
+@router.post("/pc-action")
+def pc_action_endpoint(req: PCActionRequest):
+    """Execute a validated Windows PC control action (with confirmation for sensitive actions)."""
+    result = execute_pc_action(req.action, req.params, confirmed=req.confirmed)
+    if not result.get("requires_confirmation"):
+        add_activity_log(
+            f"PC: {req.action}",
+            str(req.params),
             "success" if result.get("success") else "error",
         )
     return result

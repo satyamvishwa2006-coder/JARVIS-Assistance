@@ -86,3 +86,9 @@ class DesktopActionRequest(BaseModel):
     target: str = Field(..., min_length=1, max_length=500)
     confirmed: bool = False
 
+
+class PCActionRequest(BaseModel):
+    action: str = Field(..., min_length=1, max_length=60)
+    params: Dict[str, Any] = Field(default_factory=dict)
+    confirmed: bool = False
+

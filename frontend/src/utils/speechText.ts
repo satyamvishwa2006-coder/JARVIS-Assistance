@@ -8,7 +8,8 @@ export function detectTextLanguage(text: string): 'hindi' | 'hinglish' | 'englis
     return 'hindi';
   }
   const lower = text.toLowerCase();
-  const cues = /\b(kya|hai|hain|kaise|samjhao|batao|bhai|yaar|karo|nahi|haan|mujhe|mera|meri|accha|theek|kyun|matlab)\b/;
+  const cues =
+    /\b(kya|hai|hain|kaise|kaisa|samjhao|batao|bhai|yaar|karo|nahi|nhi|haan|han|mujhe|mera|meri|accha|achha|theek|thik|kyun|matlab|bilkul|mausam|subah|baje|yaad|dila|laga|sunao|raha|hoon)\b/;
   if (cues.test(lower)) {
     return 'hinglish';
   }

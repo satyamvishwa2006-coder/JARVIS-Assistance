@@ -113,9 +113,11 @@ export interface JarvisSettings {
 }
 
 export interface PendingConfirmation {
-  action_type: 'open_app' | 'open_folder';
+  action_type: 'open_app' | 'open_folder' | 'pc_action';
   target: string;
   message: string;
+  pcAction?: string;
+  pcParams?: Record<string, unknown>;
 }
 
 export interface ToastItem {

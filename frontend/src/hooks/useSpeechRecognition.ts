@@ -29,7 +29,11 @@ type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
 
 export function useSpeechRecognition(
   onFinalTranscript: (text: string, sttMs: number | null) => void,
-  options?: { wakeWordEnabled?: boolean; isSpeaking?: boolean }
+  options?: {
+    wakeWordEnabled?: boolean;
+    isSpeaking?: boolean;
+    preferredLanguage?: 'auto_detect' | 'english' | 'hindi' | 'hinglish';
+  }
 ) {
   const getCtor = (): SpeechRecognitionCtor | null => {
     const w = window as unknown as {
@@ -110,7 +114,12 @@ export function useSpeechRecognition(
       const recognition = new Ctor();
       recognition.continuous = false;
       recognition.interimResults = true;
-      recognition.lang = 'en-US';
+      recognition.lang =
+        options?.preferredLanguage === 'hindi'
+          ? 'hi-IN'
+          : options?.preferredLanguage === 'english'
+          ? 'en-GB'
+          : 'en-IN';
 
       recognition.onstart = () => {
         listenStartRef.current = performance.now();
@@ -169,7 +178,7 @@ export function useSpeechRecognition(
       setIsListening(false);
       setError(err instanceof Error ? err.message : 'Unable to start voice recognition.');
     }
-  }, []);
+  }, [options?.preferredLanguage]);
 
   // Optional real Web Speech wake-word listener ("Hey Jarvis" / "Jarvis")
   // Disabled by default; pauses while actively listening or while JARVIS is speaking.

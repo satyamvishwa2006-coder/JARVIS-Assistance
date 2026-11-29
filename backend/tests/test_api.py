@@ -12,7 +12,7 @@ def test_health_endpoint():
         data = resp.json()
         assert data["status"] == "online"
         assert "gemini_configured" in data
-        assert data["ai_mode"] in ("gemini", "demo")
+        assert data["ai_mode"] in ("gemini", "nvidia", "demo")
 
 
 def test_system_info_endpoint():
@@ -141,4 +141,57 @@ def test_auto_language_detection_and_chat():
         r_hg = client.post("/api/chat", json={"message": "Bhai RAM kya hai samjhao", "conversation_mode": "quick"})
         assert r_hg.status_code == 200
         assert r_hg.json()["detected_language"] == "hinglish"
+
+
+def test_hindi_hinglish_pc_intent_parser_and_safe_actions():
+    from pathlib import Path
+    from commands.pc_intents import parse_local_pc_steps
+    from services.pc_control import execute_pc_action
+
+    cases = [
+        ("Jarvis Chrome chalao.", [("open_app", {"app": "chrome"})]),
+        ("Google khol do.", [("open_url", {"url": "https://www.google.com"})]),
+        ("Internet pe search karo AI projects.", [("search_web", {"engine": "google", "query": "AI projects"})]),
+        ("Bhai mera calculator kholo.", [("open_app", {"app": "calculator"})]),
+        ("Ye window hatao.", [("manage_window", {"operation": "minimize"})]),
+        ("Sab minimize kar do.", [("manage_window", {"operation": "minimize_all"})]),
+        ("Volume thoda kam karo.", [("volume", {"mode": "down"})]),
+        ("Awaaz 80 percent kar do.", [("volume", {"mode": "set", "level": 80})]),
+        ("Ek screenshot le.", [("screenshot", {})]),
+        ("Downloads mein jao.", [("open_folder", {"location": "downloads"})]),
+        ("Desktop par ek folder banao jiska naam College ho.", [("create_folder", {"location": "desktop", "name": "College"})]),
+        ("Computer lock kar do.", [("lock_pc", {})]),
+        ("Abhi jo app khula hai usko band kar do.", [("close_active_window", {})]),
+    ]
+    for text, expected in cases:
+        parsed = parse_local_pc_steps(text)
+        assert parsed == expected, f"Failed on: {text} -> {parsed}"
+
+    multi_notepad = parse_local_pc_steps("Notepad kholo aur mera naam likho.")
+    assert multi_notepad is not None and len(multi_notepad) == 2
+    assert multi_notepad[0] == ("open_app", {"app": "notepad"})
+    assert multi_notepad[1][0] == "type_text"
+
+    multi_copy = parse_local_pc_steps("Isko copy karke dusri jagah paste kar do.")
+    assert multi_copy == [
+        ("press_hotkey", {"shortcut": "copy"}),
+        ("press_hotkey", {"shortcut": "switch_window"}),
+        ("press_hotkey", {"shortcut": "paste"}),
+    ]
+
+    # Real Windows execution checks (safe, non-destructive)
+    running = execute_pc_action("list_running_apps")
+    assert running["success"] is True
+
+    lock_guard = execute_pc_action("lock_pc", confirmed=False)
+    assert lock_guard["requires_confirmation"] is True
+
+    shot = execute_pc_action("screenshot")
+    assert shot["success"] is True
+    Path(shot["path"]).unlink(missing_ok=True)
+
+    with TestClient(app) as client:
+        bad = client.post("/api/pc-action", json={"action": "rm_rf", "params": {}, "confirmed": True})
+        assert bad.status_code == 200
+        assert bad.json()["success"] is False
 

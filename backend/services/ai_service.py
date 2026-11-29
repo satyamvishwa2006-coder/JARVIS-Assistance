@@ -197,10 +197,25 @@ def _candidate_gemini_models(requested_model: Optional[str], settings_model: str
     return unique
 
 
+_HINGLISH_CUES = {
+    "kya", "kyu", "kyun", "kaise", "kaisa", "kaisi", "bata", "batao", "batana",
+    "samjha", "samjhao", "sunao", "kar", "karo", "karna", "rha", "raha", "rahi", "rahe",
+    "ho", "hu", "hoon", "hai", "hain", "tha", "the", "thi", "mera", "meri", "mere",
+    "mujhe", "mujhko", "aaj", "kal", "ab", "abhi", "phir", "fir", "aur", "thoda",
+    "zyada", "jyada", "kam", "accha", "achha", "acha", "theek", "thik", "sahi",
+    "bilkul", "yaar", "bhai", "mausam", "gaana", "yaad", "dila", "dena", "laga",
+    "lagao", "band", "khol", "kholo", "chalu", "subah", "shaam", "raat", "baje",
+    "uska", "usko", "iska", "isko", "ise", "ye", "yeh", "wo", "woh", "kuch",
+    "koi", "sab", "haan", "han", "nahi", "nhi", "haal", "ek", "kaam", "karta",
+    "karti", "karte", "aaya", "aayi", "mein", "me", "pe", "par", "se", "ko", "ka", "ki", "ke",
+}
+
+
 def detect_message_language(
     message: str,
     preferred_language: str = "auto_detect",
     auto_detect: bool = True,
+    fallback_language: str = "english",
 ) -> str:
     lower = message.lower()
     if re.search(r"\b(in\s+hindi|hindi\s+mein|hindi\s+me)\b", lower):
@@ -215,15 +230,23 @@ def detect_message_language(
         return "english"
     if re.search(r"[\u0900-\u097F]", message):
         return "hindi"
-    hinglish_cues = {
-        "kya", "hai", "hain", "kaise", "kaisa", "kaisi", "samjhao", "batao",
-        "bhai", "yaar", "karo", "nahi", "haan", "mujhe", "mera", "meri",
-        "tum", "aap", "kyun", "matlab", "accha", "theek", "kaun", "kahan",
-        "kitna", "chalo", "sikhao", "padhao", "bolo",
-    }
-    words = set(re.findall(r"[a-z]+", lower))
-    if len(words & hinglish_cues) >= 2 or (len(words & hinglish_cues) == 1 and len(words) <= 6):
+    words = re.findall(r"[a-z]+", lower)
+    word_set = set(words)
+    hits = len(word_set & _HINGLISH_CUES)
+    if hits >= 2 or (hits == 1 and len(words) <= 6):
         return "hinglish"
+    # Maintain active conversation language for short ambiguous follow-ups ("why?", "ok", "continue")
+    if len(words) <= 3 and fallback_language in ("hindi", "hinglish"):
+        return fallback_language
+    return "english"
+
+
+def _infer_recent_language(history: List[Dict[str, Any]]) -> str:
+    for item in reversed(history[-4:]):
+        if item["role"] == "user":
+            lang = detect_message_language(item["content"], "auto_detect", True, "english")
+            if lang in ("hindi", "hinglish"):
+                return lang
     return "english"
 
 
@@ -255,9 +278,15 @@ def _build_personality_directives(settings: Dict[str, str], target_lang: str) ->
         parts.append("- Be emotionally perceptive: show genuine warmth, celebrate achievements, and respond gently during difficult moments.")
 
     if target_lang == "hindi":
-        parts.append("[LANGUAGE: Respond naturally in Hindi (Devanagari script) with a calm, intelligent JARVIS tone.]")
+        parts.append(
+            "[LANGUAGE: Respond in friendly, modern, conversational Hindi (Devanagari script) — NOT stiff textbook Hindi. "
+            "Use natural Indian expressions like 'जी सर', 'अच्छा, समझ गया', 'बिल्कुल', 'एक सेकंड, चेक करता हूँ' only when contextually appropriate.]"
+        )
     elif target_lang == "hinglish":
-        parts.append("[LANGUAGE: Respond naturally in conversational Hinglish (Hindi written in Latin script mixed with clear English technical terms).]")
+        parts.append(
+            "[LANGUAGE: Respond in natural, fluent Indian Hinglish (everyday Hindi written in Latin script mixed with clear English technical terms). "
+            "Sound like an intelligent, friendly companion — e.g. 'Bilkul Sir', 'Achha, samajh gaya', 'Ek second, check karta hoon' when natural.]"
+        )
     else:
         parts.append("[LANGUAGE: Respond in clear, natural English.]")
     return "\n".join(parts)
@@ -342,10 +371,12 @@ async def generate_ai_reply_async(
     settings = bundle["settings"]
     mode = "study" if student_mode else (conversation_mode or settings.get("conversation_mode", "normal"))
     tier, length_hint = classify_query_tier(message, mode)
+    recent_lang = _infer_recent_language(bundle["history"])
     target_lang = detect_message_language(
         message,
         settings.get("preferred_language", "auto_detect"),
         settings.get("auto_language_detect", "true") == "true",
+        fallback_language=recent_lang,
     )
     system_instruction = _build_system_instruction(
         mode, message, settings.get("preferred_name", ""), bundle["memories"], length_hint, settings, target_lang
@@ -432,10 +463,12 @@ async def stream_ai_reply_async(
     settings = bundle["settings"]
     mode = "study" if student_mode else (conversation_mode or settings.get("conversation_mode", "normal"))
     tier, length_hint = classify_query_tier(message, mode)
+    recent_lang = _infer_recent_language(bundle["history"])
     target_lang = detect_message_language(
         message,
         settings.get("preferred_language", "auto_detect"),
         settings.get("auto_language_detect", "true") == "true",
+        fallback_language=recent_lang,
     )
     system_instruction = _build_system_instruction(
         mode, message, settings.get("preferred_name", ""), bundle["memories"], length_hint, settings, target_lang
